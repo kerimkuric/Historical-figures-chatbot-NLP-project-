@@ -1,141 +1,120 @@
-"""Generate summary statistics and publication-ready corpus charts.
+"""Generate summary statistics and charts for the passages.
 
-Team-written aggregation and plotting flow. Pandas, NumPy, Matplotlib,
-and Seaborn are external libraries.
+Team-written aggregation and plotting flow. Pandas, Matplotlib, Seaborn and
+the scikit-learn stop word list are external.
 """
 
 import re
 from collections import Counter
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")  # Save charts to files without opening a window.
+
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
-from config import FIGURES_DIR, PROCESSED_DATA_DIR, set_seed
+from config import FIGURES_DIR, HISTORICAL_FIGURE, PASSAGES_PATH
 
 
-SPLIT_FILES = {
-    "train": "train.csv",
-    "val": "val.csv",
-    "test": "test.csv",
+# Function words of George Long's 1862 English, missing from modern lists.
+OLD_ENGLISH_STOP_WORDS = {
+    "thou", "thee", "thy", "thine", "thyself", "art", "hast", "hath", "dost",
+    "doth", "wilt", "shalt", "canst", "mayest", "shall", "ye",
 }
+STOP_WORDS = ENGLISH_STOP_WORDS | OLD_ENGLISH_STOP_WORDS
 
 
-def load_splits() -> dict[str, pd.DataFrame]:
-    """Load all processed splits."""
+def load_passages() -> pd.DataFrame:
+    """Load the processed passages."""
 
-    splits = {}
-    for name, filename in SPLIT_FILES.items():
-        path = PROCESSED_DATA_DIR / filename
-        if not path.exists():
-            raise FileNotFoundError(
-                f"Missing {path}. Run: python src/preprocess.py --download"
-            )
-        splits[name] = pd.read_csv(path)
-    return splits
+    if not PASSAGES_PATH.exists():
+        raise FileNotFoundError(
+            f"Missing {PASSAGES_PATH}. Run: python src/preprocess.py"
+        )
+    return pd.read_csv(PASSAGES_PATH)
 
 
 def tokenize(text: str) -> list[str]:
     """Return lowercase word tokens while retaining Unicode letters."""
 
-    return re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)?", str(text).lower(),
-                      flags=re.UNICODE)
+    return re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)?", text.lower())
 
 
-def build_summary(splits: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Build sample counts, length statistics, and vocabulary size."""
+def build_summary(passages: pd.DataFrame) -> pd.DataFrame:
+    """Count passages, words and distinct words for each source."""
 
     rows = []
-    for name, frame in splits.items():
-        texts = frame["text"].fillna("").astype(str)
-        token_lists = [tokenize(text) for text in texts]
-        word_counts = [len(tokens) for tokens in token_lists]
-        vocabulary = {token for tokens in token_lists for token in tokens}
+    for source, group in passages.groupby("source", sort=False):
+        token_lists = group["text"].map(tokenize)
+        word_counts = token_lists.map(len)
         rows.append({
-            "split": name,
-            "samples": len(frame),
-            "avg_words": round(sum(word_counts) / len(word_counts), 2),
-            "avg_characters": round(
-                texts.str.len().mean(), 2
-            ),
-            "vocabulary_size": len(vocabulary),
+            "source": source,
+            "passages": len(group),
+            "total_words": word_counts.sum(),
+            "avg_words": round(word_counts.mean(), 1),
+            "vocabulary_size": len(set().union(*token_lists)),
         })
     return pd.DataFrame(rows)
 
 
-def save_length_chart(splits: dict[str, pd.DataFrame], output: Path) -> None:
-    """Save a text-length distribution chart."""
+def count_terms(texts: pd.Series) -> Counter:
+    """Count words that carry meaning, leaving out stop words."""
 
-    frames = []
-    for name, frame in splits.items():
-        plotted = frame[["text"]].copy()
-        plotted["split"] = name
-        plotted["word_count"] = plotted["text"].fillna("").astype(str).apply(
-            lambda text: len(tokenize(text))
-        )
-        frames.append(plotted)
-
-    combined = pd.concat(frames, ignore_index=True)
-    sns.set_theme(style="whitegrid")
-    fig, axis = plt.subplots(figsize=(9, 5.5))
-    sns.histplot(
-        data=combined,
-        x="word_count",
-        hue="split",
-        bins=30,
-        kde=True,
-        ax=axis,
+    return Counter(
+        token
+        for text in texts
+        for token in tokenize(text)
+        if token not in STOP_WORDS and len(token) > 2
     )
-    axis.set_title("Text Length Distribution Across Splits")
-    axis.set_xlabel("Word Count")
-    axis.set_ylabel("Frequency")
+
+
+def save_length_chart(passages: pd.DataFrame, output: Path) -> None:
+    """Save the distribution of passage lengths for each source."""
+
+    plotted = passages.assign(
+        word_count=passages["text"].map(lambda text: len(tokenize(text)))
+    )
+    sns.set_theme(style="whitegrid")
+    fig, axis = plt.subplots(figsize=(9, 5))
+    sns.boxplot(data=plotted, x="word_count", y="source", color="#6baed6", ax=axis)
+    axis.set_title("Passage Length by Source")
+    axis.set_xlabel("Words per passage")
+    axis.set_ylabel("")
     fig.tight_layout()
-    fig.savefig(output, dpi=300, bbox_inches="tight")
+    fig.savefig(output, dpi=300)
     plt.close(fig)
 
 
-def save_frequency_chart(splits: dict[str, pd.DataFrame], output: Path) -> None:
-    """Save the 15 most frequent non-stopword terms across all splits."""
+def save_frequency_chart(texts: pd.Series, output: Path) -> None:
+    """Save the 15 most frequent terms."""
 
-    counts = Counter()
-    for frame in splits.values():
-        for text in frame["text"].fillna("").astype(str):
-            counts.update(
-                token for token in tokenize(text)
-                if token not in ENGLISH_STOP_WORDS and len(token) > 2
-            )
-
-    most_common = counts.most_common(15)
-    if not most_common:
-        return
-
-    terms, frequencies = zip(*most_common)
+    terms, frequencies = zip(*count_terms(texts).most_common(15))
     sns.set_theme(style="whitegrid")
-    fig, axis = plt.subplots(figsize=(10, 6))
-    sns.barplot(x=list(frequencies), y=list(terms), hue=list(terms),
-                legend=False, palette="crest", ax=axis)
-    axis.set_title("Top 15 Most Frequent Non-Stopword Terms")
+    fig, axis = plt.subplots(figsize=(9, 6))
+    sns.barplot(x=list(frequencies), y=list(terms), color="#6baed6", ax=axis)
+    axis.set_title("Most Frequent Terms in the Meditations")
     axis.set_xlabel("Frequency")
-    axis.set_ylabel("Term")
+    axis.set_ylabel("")
     fig.tight_layout()
-    fig.savefig(output, dpi=300, bbox_inches="tight")
+    fig.savefig(output, dpi=300)
     plt.close(fig)
 
 
 def main() -> None:
-    set_seed()
-    splits = load_splits()
-    summary = build_summary(splits)
-    print("Corpus Summary")
+    passages = load_passages()
+    summary = build_summary(passages)
     print(summary.to_string(index=False))
 
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    save_length_chart(splits, FIGURES_DIR / "text_length_distribution.png")
-    save_frequency_chart(splits, FIGURES_DIR / "top_terms.png")
-    print("Saved figures/text_length_distribution.png")
-    print("Saved figures/top_terms.png")
+    summary.to_csv(FIGURES_DIR / "corpus_summary.csv", index=False)
+    save_length_chart(passages, FIGURES_DIR / "passage_length_by_source.png")
+    marcus = passages[passages["author"] == HISTORICAL_FIGURE]
+    save_frequency_chart(marcus["text"], FIGURES_DIR / "top_terms.png")
+    print(f"Saved the summary and two charts to {FIGURES_DIR}")
 
 
 if __name__ == "__main__":

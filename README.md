@@ -6,14 +6,19 @@ in the voice of Marcus Aurelius using public-domain historical text.
 ## Dataset and License
 
 - **Figure:** Marcus Aurelius
-- **Dataset:** *Meditations*
-- **Source:** [Project Gutenberg, eBook 2680](https://www.gutenberg.org/ebooks/2680)
-- **License:** Public Domain. Verify the applicable jurisdiction and Gutenberg
-  notice before redistribution.
-- **Acquisition:** `data/raw/marcus_aurelius_meditations.txt` contains a small
-  local public-domain passage set for reproducible testing. Run
-  `python src/preprocess.py --download` to replace it with the fuller
-  Project Gutenberg eBook 2680 text before preprocessing.
+- **Marcus's own words:** *Meditations*, translated by George Long
+  ([Project Gutenberg, eBook 15877](https://www.gutenberg.org/ebooks/15877)),
+  public domain in the USA
+- **Life facts:** *Encyclopædia Britannica* (1911), public domain in the USA,
+  and English Wikipedia,
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+
+The texts are stored in `data/raw/`. Exact versions, links and licenses are in
+[`data/raw/SOURCES.md`](data/raw/SOURCES.md).
+
+`data/processed/passages.csv` holds the cleaned passages. Its `source` and
+`author` columns show where each passage comes from. Rows with the source
+`Wikipedia` stay under CC BY-SA 4.0.
 
 ## Team
 
@@ -25,13 +30,21 @@ in the voice of Marcus Aurelius using public-domain historical text.
 
 ## Installation
 
-Run every command from the repository root in a Windows terminal.
+The project uses Python 3.12. Run every command from the repository root in a
+Windows terminal.
 
 ```powershell
-python -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+```
+
+With [uv](https://docs.astral.sh/uv/), use these commands instead:
+
+```powershell
+uv venv --python 3.12 .venv
+.\.venv\Scripts\Activate.ps1
+uv pip install -r requirements.txt
 ```
 
 ## Run the Pipeline
@@ -39,41 +52,56 @@ pip install -r requirements.txt
 Run in this order:
 
 ```powershell
-python src/preprocess.py --download
+python src/preprocess.py
 python src/eda.py
 python src/baseline.py
 python src/baseline.py --chat
 ```
 
-The preprocess script creates `data/processed/train.csv`,
-`data/processed/val.csv`, and `data/processed/test.csv` using an 80/10/10
-deterministic split.
+| Script | Creates |
+|---|---|
+| `preprocess.py` | `data/processed/passages.csv` |
+| `eda.py` | `figures/corpus_summary.csv`, `figures/passage_length_by_source.png`, `figures/top_terms.png` |
+| `baseline.py` | `figures/baseline_results.csv` |
 
-EDA creates:
+Run the tests with `python -m pytest`.
 
-- `figures/text_length_distribution.png`
-- `figures/top_terms.png`
+## Passages
 
-Baseline evaluation creates `figures/baseline_results.csv`.
+The three texts are split into 916 passages of at most 150 words. Each numbered
+section of the *Meditations* is its own passage, and longer sections are divided
+between sentences. Footnotes, indexes and the Britannica bibliography are left
+out. George Long's own essays are labeled with his name, so they are not
+presented as the words of Marcus Aurelius.
+
+All passages are searchable. They are not divided into training and test sets,
+because a passage left out of the search could never be found.
+
+## Questions
+
+`data/questions/questions.csv` holds 30 development and 120 test questions with
+reference answers and source quotes. The baseline runs on the development
+questions. The test questions are kept for the final results. See
+[`data/questions/README.md`](data/questions/README.md) for the format and the
+checking steps.
 
 ## Pipeline
 
 ```mermaid
 flowchart LR
-    A["Project Gutenberg source<br/>[External Dataset]"] --> B["Local raw text<br/>[Team Work]"]
-    B --> C["Cleaning and deterministic split<br/>[Team Work]"]
-    C --> D["train.csv / val.csv / test.csv<br/>[Team Work]"]
-    D --> E["TF-IDF vectorizer<br/>[External Library]"]
-    E --> F["Cosine-similarity retrieval<br/>[External Library]"]
-    F --> G["Generated response + source passage<br/>[Team Work]"]
-    H["Team test set JSON<br/>[Team Work]"] --> I["ROUGE-1 and similarity metrics<br/>[Team Work]"]
-    G --> I
+    A["Meditations, Britannica, Wikipedia<br/>[External Dataset]"] --> B["Cleaning and splitting<br/>[Team Work]"]
+    B --> C["passages.csv<br/>[Team Work]"]
+    C --> D["TF-IDF vectorizer<br/>[External Library]"]
+    D --> E["Cosine-similarity retrieval<br/>[External Library]"]
+    E --> F["Best passage + its author<br/>[Team Work]"]
+    G["Development questions<br/>[Team Work]"] --> H["ROUGE-1 and similarity metrics<br/>[Team Work]"]
+    F --> H
 ```
 
 ## Baseline Design
 
 The baseline uses scikit-learn `TfidfVectorizer` with 1--2 word n-grams and
-cosine similarity over processed training passages. It is deterministic and is
+cosine similarity over all passages. It is deterministic and is
 a retrieval baseline, not evidence that a response is factually correct or
 stylistically authentic.
 
@@ -104,7 +132,7 @@ Type `exit` or `quit` to stop.
 
 ## Reproducibility
 
-`src/config.py` sets `SEED = 42` and seeds Python and NumPy. Scikit-learn
-split and model operations receive fixed seeds or deterministic defaults.
+`src/config.py` sets `SEED = 42` and seeds Python and NumPy. Preprocessing and
+the baseline contain no random steps.
 All paths resolve from the repository root, so no manual path edits are needed.
 

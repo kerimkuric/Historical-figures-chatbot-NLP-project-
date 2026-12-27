@@ -10,6 +10,7 @@ import numpy as np
 
 
 SEED = 42
+MAX_PASSAGE_WORDS = 150
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
@@ -17,12 +18,11 @@ PROCESSED_DATA_DIR = DATA_DIR / "processed"
 FIGURES_DIR = PROJECT_ROOT / "figures"
 
 HISTORICAL_FIGURE = "Marcus Aurelius"
-DATASET_NAME = "Meditations"
-RAW_TEXT_PATH = RAW_DATA_DIR / "marcus_aurelius_meditations.txt"
-TRAIN_PATH = PROCESSED_DATA_DIR / "train.csv"
-VAL_PATH = PROCESSED_DATA_DIR / "val.csv"
-TEST_PATH = PROCESSED_DATA_DIR / "test.csv"
-TEST_SET_PATH = PROCESSED_DATA_DIR / "team_test_set.json"
+LONG_PATH = RAW_DATA_DIR / "long_meditations.txt"
+BRITANNICA_PATH = RAW_DATA_DIR / "britannica_1911.txt"
+WIKIPEDIA_PATH = RAW_DATA_DIR / "wikipedia_marcus_aurelius.txt"
+PASSAGES_PATH = PROCESSED_DATA_DIR / "passages.csv"
+QUESTIONS_PATH = DATA_DIR / "questions" / "questions.csv"
 BASELINE_RESULTS_PATH = FIGURES_DIR / "baseline_results.csv"
 
 

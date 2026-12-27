@@ -6,7 +6,6 @@ scikit-learn, an external machine-learning library.
 """
 
 import argparse
-import json
 import re
 import time
 from collections import Counter
@@ -18,8 +17,8 @@ from sklearn.metrics.pairwise import cosine_similarity
 from config import (
     BASELINE_RESULTS_PATH,
     HISTORICAL_FIGURE,
-    TEST_SET_PATH,
-    TRAIN_PATH,
+    QUESTIONS_PATH,
+    PASSAGES_PATH,
     set_seed,
 )
 
@@ -49,7 +48,7 @@ def rouge1_f1(reference: str, candidate: str) -> float:
 class TfidfRetrievalBaseline:
     """Deterministic retrieval baseline built on external scikit-learn tools."""
 
-    def __init__(self, passages: list[str]) -> None:
+    def __init__(self, passages: pd.DataFrame) -> None:
         self.passages = passages
         self.vectorizer = TfidfVectorizer(
             lowercase=True,
@@ -57,59 +56,56 @@ class TfidfRetrievalBaseline:
             ngram_range=(1, 2),
             sublinear_tf=True,
         )
-        self.passages_matrix = self.vectorizer.fit_transform(passages)
+        self.passages_matrix = self.vectorizer.fit_transform(passages["text"])
 
-    def retrieve(self, query: str) -> tuple[str, float]:
+    def retrieve(self, query: str) -> tuple[pd.Series, float]:
         query_matrix = self.vectorizer.transform([query])
         similarities = cosine_similarity(query_matrix, self.passages_matrix)[0]
         best_index = int(similarities.argmax())
-        return self.passages[best_index], float(similarities[best_index])
+        return self.passages.iloc[best_index], float(similarities[best_index])
 
     def answer(self, query: str) -> tuple[str, float]:
         passage, score = self.retrieve(query)
-        return (
-            f"As Marcus Aurelius might reflect: {passage}",
-            score,
-        )
+        if passage["author"] == HISTORICAL_FIGURE:
+            introduction = f"As {HISTORICAL_FIGURE} wrote"
+        else:
+            introduction = f"According to {passage['source']}"
+        return f"{introduction}: {passage['text']}", score
 
 
 def load_model() -> TfidfRetrievalBaseline:
-    if not TRAIN_PATH.exists():
+    if not PASSAGES_PATH.exists():
         raise FileNotFoundError(
-            f"Missing {TRAIN_PATH}. Run python src/preprocess.py --download "
+            f"Missing {PASSAGES_PATH}. Run python src/preprocess.py "
             "before starting the baseline."
         )
-    frame = pd.read_csv(TRAIN_PATH)
-    passages = frame["text"].dropna().astype(str).tolist()
-    if not passages:
-        raise ValueError("Training split contains no passages.")
+    passages = pd.read_csv(PASSAGES_PATH)
     return TfidfRetrievalBaseline(passages)
 
 
-def evaluate(model: TfidfRetrievalBaseline) -> pd.DataFrame:
-    if not TEST_SET_PATH.exists():
-        raise FileNotFoundError(f"Missing {TEST_SET_PATH}.")
+def evaluate(model: TfidfRetrievalBaseline, split: str = "dev") -> pd.DataFrame:
+    """Answer the questions of one split and score each answer.
 
-    test_items = json.loads(
-        TEST_SET_PATH.read_text(encoding="utf-8")
-    )
+    The default is the development split. The test split is used only once,
+    for the final results.
+    """
+
+    questions = pd.read_csv(QUESTIONS_PATH, keep_default_na=False)
     rows = []
-    for item in test_items:
-        prompt = item["prompt"]
-        reference = item["reference_answer"]
+    for item in questions[questions["split"] == split].itertuples():
         started = time.perf_counter()
-        response, retrieval_similarity = model.answer(prompt)
+        response, retrieval_similarity = model.answer(item.question)
         latency_ms = (time.perf_counter() - started) * 1000
         rows.append({
-            "prompt": prompt,
-            "category": item["category"],
+            "id": item.id,
+            "category": item.category,
+            "question": item.question,
+            "expected": item.expected,
+            "reference_answer": item.reference_answer,
             "response": response,
-            "reference_answer": reference,
             "latency_ms": round(latency_ms, 3),
             "retrieval_similarity": round(retrieval_similarity, 4),
-            "rouge1_f1": round(
-                rouge1_f1(reference, response), 4
-            ),
+            "rouge1_f1": round(rouge1_f1(item.reference_answer, response), 4),
         })
     return pd.DataFrame(rows)
 
@@ -152,7 +148,7 @@ def main() -> None:
     BASELINE_RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     results.to_csv(BASELINE_RESULTS_PATH, index=False, encoding="utf-8")
     print(results[[
-        "prompt",
+        "question",
         "latency_ms",
         "retrieval_similarity",
         "rouge1_f1",

@@ -1,0 +1,5 @@
+source,passages,total_words,avg_words,vocabulary_size
+Long's essays,162,17674,109.1,2702
+Meditations,617,45597,73.9,4035
+Britannica 1911,31,3381,109.1,1220
+Wikipedia,106,9511,89.7,2488

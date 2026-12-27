@@ -1,169 +1,254 @@
-"""Download or load, clean, and deterministically split the Marcus Aurelius corpus.
+"""Clean the source texts and split them into labeled passages.
 
-Team-written logic: file acquisition, cleaning, paragraph construction, and
-splitting. Pandas and scikit-learn are external libraries used for data I/O
-and deterministic train/validation/test partitioning.
+Team-written logic: cleaning rules, book parsing and passage splitting.
+Pandas is an external library used to save the result.
+
+Every passage records who wrote it, so that the chatbot never presents the
+words of a translator or an encyclopedia as the words of Marcus Aurelius.
 """
 
-import argparse
 import re
-from pathlib import Path
-from urllib.parse import urlparse
 
 import pandas as pd
-import requests
-from sklearn.model_selection import train_test_split
 
 from config import (
-    PROCESSED_DATA_DIR,
-    RAW_DATA_DIR,
-    RAW_TEXT_PATH,
-    SEED,
-    set_seed,
+    BRITANNICA_PATH,
+    LONG_PATH,
+    MAX_PASSAGE_WORDS,
+    PASSAGES_PATH,
+    WIKIPEDIA_PATH,
 )
 
 
-GUTENBERG_URL = "https://www.gutenberg.org/cache/epub/2680/pg2680.txt"
+MIN_PARAGRAPH_WORDS = 25
+
+BOOK_NUMBERS = {
+    numeral: number
+    for number, numeral in enumerate(
+        "I II III IV V VI VII VIII IX X XI XII".split(), start=1
+    )
+}
+
+# A sentence ends at . ! or ? (plus closing quotes) before a new sentence.
+# The first two checks skip initials ("M. Annius") and eras ("A.D. 121").
+SENTENCE_END = re.compile(
+    r"(?<!\b[A-Z]\.)(?<!\b[A-Z]\.[A-Z]\.)(?<=[.!?\"”'’)])(?<![,;:\w][\"”'’)])"
+    r"\s+(?=[\"“'‘(\[]?[A-Z0-9])"
+)
 
 
-def download_dataset(url: str, destination: Path) -> None:
-    """Download a public-domain text, with a clear failure message."""
+def normalize_whitespace(text: str) -> str:
+    """Put a paragraph on one line with single spaces."""
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("Dataset URL must use HTTP or HTTPS.")
-
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    destination.write_text(response.text, encoding="utf-8")
-    print(f"Downloaded dataset to {destination}")
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def clean_text(text: str) -> str:
-    """Normalize whitespace while preserving Unicode and historical punctuation."""
+def split_paragraphs(text: str) -> list[str]:
+    """Split a text at blank lines."""
 
-    text = text.replace("\ufeff", "")
-    text = text.replace("\u00ad", "")
-    text = re.sub(r"\r\n?", "\n", text)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r"\n ", "\n", text)
-    text = re.sub(r"\s+\Z", "", text)
-    return text.strip()
+    return [p for p in re.split(r"\n\s*\n", text) if p.strip()]
 
 
 def strip_gutenberg_boilerplate(text: str) -> str:
-    """Remove common Project Gutenberg header and footer markers."""
+    """Keep only the text between the Project Gutenberg markers."""
 
-    start = re.search(
-        r"\*\*\*\s*START OF (?:THIS|THE) PROJECT GUTENBERG EBOOK.*?\*\*\*",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if start:
-        text = text[start.end():]
-
-    end = re.search(
-        r"\*\*\*\s*END OF (?:THIS|THE) PROJECT GUTENBERG EBOOK.*?\*\*\*",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if end:
-        text = text[:end.start()]
-    return text
+    start = re.search(r"\*\*\* START OF.*?\*\*\*", text, flags=re.DOTALL)
+    end = re.search(r"\*\*\* END OF", text)
+    return text[start.end() if start else 0:end.start() if end else len(text)]
 
 
-def load_raw_text(path: Path) -> str:
-    """Load .txt or .csv raw input and return cleaned text."""
+def clean_long_text(text: str) -> str:
+    """Remove footnotes and typesetting marks from George Long's book.
 
-    if not path.exists():
-        raise FileNotFoundError(
-            f"Raw data not found: {path}. Run with --download or place "
-            "a UTF-8 text file in data/raw/."
-        )
+    Footnotes are indented blocks that start with a marker such as [A].
+    Indented poetry has no marker and is kept, and so are words in brackets
+    that Long added to complete a sentence.
+    """
 
-    if path.suffix.lower() == ".csv":
-        frame = pd.read_csv(path)
-        candidate = next(
-            (column for column in ("text", "quote", "passage")
-             if column in frame.columns),
-            None,
-        )
-        if candidate is None:
-            raise ValueError("CSV must contain a 'text', 'quote', or 'passage' column.")
-        return "\n\n".join(frame[candidate].dropna().astype(str).tolist())
+    kept = []
+    in_footnote = False
+    for paragraph in split_paragraphs(text):
+        paragraph = paragraph.strip("\n")
+        if re.match(r"\s+\[[A-Z]\]", paragraph):
+            in_footnote = True
+        elif not paragraph.startswith(" "):
+            in_footnote = False
+        if not in_footnote:
+            kept.append(normalize_whitespace(paragraph))
+    text = "\n\n".join(kept)
 
-    return path.read_text(encoding="utf-8")
+    text = re.sub(r"\[Illustration[^\]]*\]\s*", "", text)
+    text = re.sub(r"\[Greek: ([^\]]*)\]", r"\1", text)
+    text = re.sub(r"\[[A-Z]\]", "", text)
+    text = re.sub(r"[_+]", "", text).replace("--", "—")
+    # Removing a mark can leave extra spaces behind.
+    return "\n\n".join(normalize_whitespace(p) for p in split_paragraphs(text))
 
 
-def paragraph_records(text: str) -> list[dict[str, str]]:
-    """Create one-record-per-paragraph data suitable for retrieval."""
+def split_overlong(text: str, max_words: int) -> list[str]:
+    """Cut a text that is too long at semicolons, then commas, then words."""
 
-    cleaned = clean_text(strip_gutenberg_boilerplate(text))
-    paragraphs = re.split(r"\n\s*\n", cleaned)
+    if len(text.split()) <= max_words:
+        return [text]
+    for boundary in (r"(?<=[;:])\s+", r"(?<=[,—])\s+"):
+        parts = re.split(boundary, text)
+        if len(parts) > 1:
+            return [
+                piece for part in parts for piece in split_overlong(part, max_words)
+            ]
+    words = text.split()
+    return [
+        " ".join(words[start:start + max_words])
+        for start in range(0, len(words), max_words)
+    ]
+
+
+def chunk_text(text: str, max_words: int = MAX_PASSAGE_WORDS) -> list[str]:
+    """Split a text into chunks of whole sentences, up to max_words each.
+
+    Marcus sometimes writes sentences longer than max_words. Only those are
+    cut inside the sentence.
+    """
+
+    chunks: list[str] = []
+    for sentence in SENTENCE_END.split(text):
+        pieces = split_overlong(sentence, max_words)
+        for piece in pieces:
+            if chunks and len(f"{chunks[-1]} {piece}".split()) <= max_words:
+                chunks[-1] += " " + piece
+            else:
+                chunks.append(piece)
+    return chunks
+
+
+def join_short_paragraphs(paragraphs: list[str]) -> list[str]:
+    """Attach a paragraph to the previous one when either is very short."""
+
+    joined: list[str] = []
+    for paragraph in paragraphs:
+        if joined and min(
+            len(joined[-1].split()), len(paragraph.split())
+        ) < MIN_PARAGRAPH_WORDS:
+            joined[-1] += " " + paragraph
+        else:
+            joined.append(paragraph)
+    return joined
+
+
+def parse_article(
+    text: str, prefix: str, source: str, author: str,
+    first_section: str = "Introduction",
+) -> list[dict[str, str]]:
+    """Turn an article with "## Heading" lines into labeled passages."""
+
+    sections: list[tuple[str, list[str]]] = [(first_section, [])]
+    main_heading = ""
+    for paragraph in split_paragraphs(text):
+        heading = re.match(r"(#+) (.+)", paragraph)
+        if not heading:
+            sections[-1][1].append(normalize_whitespace(paragraph))
+        elif len(heading.group(1)) == 2:
+            main_heading = heading.group(2)
+            sections.append((main_heading, []))
+        else:
+            sections.append((f"{main_heading}: {heading.group(2)}", []))
+
     records = []
-    for index, paragraph in enumerate(paragraphs, start=1):
-        paragraph = clean_text(paragraph)
-        if len(paragraph.split()) >= 4:
-            records.append({"id": f"passage_{index}", "text": paragraph})
+    for section, paragraphs in sections:
+        for paragraph in join_short_paragraphs(paragraphs):
+            for chunk in chunk_text(paragraph):
+                records.append({
+                    "id": f"{prefix}_{len(records) + 1:03d}",
+                    "source": source,
+                    "author": author,
+                    "section": section,
+                    "text": chunk,
+                })
     return records
 
 
-def split_and_save(records: list[dict[str, str]]) -> tuple[int, int, int]:
-    """Create deterministic 80/10/10 splits and save them as CSV."""
+def parse_thoughts(text: str) -> list[dict[str, str]]:
+    """Split the twelve books into their numbered sections.
 
-    if len(records) < 10:
-        raise ValueError(
-            f"Need at least 10 text passages; found {len(records)}."
-        )
+    The first section of each book has no printed number.
+    """
 
-    frame = pd.DataFrame(records)
-    train, remainder = train_test_split(
-        frame,
-        train_size=0.80,
-        random_state=SEED,
-        shuffle=True,
+    sections: list[tuple[int, int, list[str]]] = []
+    for paragraph in split_paragraphs(text):
+        book = re.fullmatch(r"([IVX]+)\.", paragraph)
+        numbered = re.match(r"(\d+)\. (.+)", paragraph)
+        if book:
+            sections.append((BOOK_NUMBERS[book.group(1)], 1, []))
+        elif numbered:
+            sections.append(
+                (sections[-1][0], int(numbered.group(1)), [numbered.group(2)])
+            )
+        elif sections:
+            sections[-1][2].append(paragraph)
+
+    records = []
+    for book_number, number, paragraphs in sections:
+        chunks = chunk_text(" ".join(paragraphs))
+        for part, chunk in enumerate(chunks, start=1):
+            suffix = f"_part{part}" if len(chunks) > 1 else ""
+            records.append({
+                "id": f"med_{book_number:02d}_{number:02d}{suffix}",
+                "source": "Meditations",
+                "author": "Marcus Aurelius",
+                "section": f"Book {book_number}, section {number}",
+                "text": chunk,
+            })
+    return records
+
+
+def parse_long(text: str) -> list[dict[str, str]]:
+    """Split George Long's book into his own essays and Marcus's words."""
+
+    text = clean_long_text(strip_gutenberg_boilerplate(text))
+    parts = re.split(
+        r"^(BIOGRAPHICAL SKETCH|THE PHILOSOPHY|THE THOUGHTS)\n\nOF\n\n"
+        r"MARCUS AURELIUS ANTONI(?:N)?US\.?$|^(INDEXES\.)$",
+        text,
+        flags=re.MULTILINE,
     )
-    val, test = train_test_split(
-        remainder,
-        test_size=0.50,
-        random_state=SEED,
-        shuffle=True,
+    bodies = {
+        (parts[i] or parts[i + 1]): parts[i + 2]
+        for i in range(1, len(parts) - 2, 3)
+    }
+
+    essay_labels = {"source": "Long's essays", "author": "George Long"}
+    return (
+        parse_article(bodies["BIOGRAPHICAL SKETCH"], "longbio",
+                      first_section="Biographical Sketch", **essay_labels)
+        + parse_article(bodies["THE PHILOSOPHY"], "longphil",
+                        first_section="The Philosophy", **essay_labels)
+        + parse_thoughts(bodies["THE THOUGHTS"])
     )
 
-    PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    train.to_csv(PROCESSED_DATA_DIR / "train.csv", index=False, encoding="utf-8")
-    val.to_csv(PROCESSED_DATA_DIR / "val.csv", index=False, encoding="utf-8")
-    test.to_csv(PROCESSED_DATA_DIR / "test.csv", index=False, encoding="utf-8")
-    return len(train), len(val), len(test)
+
+def build_passages() -> list[dict[str, str]]:
+    """Read the three source files and return all passages."""
+
+    britannica = split_paragraphs(BRITANNICA_PATH.read_text(encoding="utf-8"))
+    # The last paragraph of the Britannica article is a bibliography.
+    britannica_text = "\n\n".join(britannica[:-1])
+
+    return (
+        parse_long(LONG_PATH.read_text(encoding="utf-8"))
+        + parse_article(britannica_text, "eb", "Britannica 1911",
+                        "John Malcolm Mitchell", first_section="Article")
+        + parse_article(WIKIPEDIA_PATH.read_text(encoding="utf-8"), "wiki",
+                        "Wikipedia", "Wikipedia contributors")
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Preprocess the historical figure text corpus."
-    )
-    parser.add_argument(
-        "--download",
-        action="store_true",
-        help="Download the configured Project Gutenberg text if raw data is absent.",
-    )
-    args = parser.parse_args()
+    passages = pd.DataFrame(build_passages())
+    PASSAGES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    passages.to_csv(PASSAGES_PATH, index=False, encoding="utf-8")
 
-    set_seed()
-    RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-    if args.download:
-        download_dataset(GUTENBERG_URL, RAW_TEXT_PATH)
-
-    text = load_raw_text(RAW_TEXT_PATH)
-    records = paragraph_records(text)
-    train_count, val_count, test_count = split_and_save(records)
-
-    print(
-        f"Saved {len(records)} passages to data/processed/ "
-        f"(train={train_count}, val={val_count}, test={test_count})."
-    )
+    print(passages.groupby(["source", "author"], sort=False).size().to_string())
+    print(f"Saved {len(passages)} passages to {PASSAGES_PATH}")
 
 
 if __name__ == "__main__":
